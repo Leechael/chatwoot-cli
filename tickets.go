@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func payload(v any) []any {
@@ -83,6 +84,55 @@ func messageHistory(ctx context.Context, id, before string, all bool) (any, erro
 	}
 	return nil, errors.New("message pagination exceeded 10000 pages")
 }
+func messageTime(m map[string]any) (time.Time, string) {
+	v := m["created_at"]
+	if v == nil {
+		v = m["createdAt"]
+	}
+	s := fmt.Sprint(v)
+	if n, e := strconv.ParseInt(s, 10, 64); e == nil {
+		if n > 1e12 {
+			n /= 1000
+		}
+		t := time.Unix(n, 0).UTC()
+		return t, t.Format(time.RFC3339)
+	}
+	if t, e := time.Parse(time.RFC3339, s); e == nil {
+		return t, t.UTC().Format(time.RFC3339)
+	}
+	return time.Time{}, s
+}
+func followupSummary(v any) map[string]any {
+	var inT, outT time.Time
+	result := map[string]any{"last_incoming_at": nil, "last_incoming_id": nil, "last_outgoing_at": nil, "last_outgoing_id": nil}
+	for _, x := range listValue(v) {
+		m, ok := x.(map[string]any)
+		if !ok {
+			continue
+		}
+		typ := fmt.Sprint(m["message_type"])
+		private := boolValue(m["private"])
+		incoming := typ == "0" || strings.EqualFold(typ, "incoming")
+		outgoing := typ == "1" || strings.EqualFold(typ, "outgoing")
+		if incoming && !private || outgoing && !private {
+			t, stamp := messageTime(m)
+			if incoming && (inT.IsZero() || t.After(inT) || t.Equal(inT) && idOf(m) > idOfAny(result["last_incoming_id"])) {
+				inT = t
+				result["last_incoming_at"] = stamp
+				result["last_incoming_id"] = m["id"]
+			}
+			if outgoing && (outT.IsZero() || t.After(outT) || t.Equal(outT) && idOf(m) > idOfAny(result["last_outgoing_id"])) {
+				outT = t
+				result["last_outgoing_at"] = stamp
+				result["last_outgoing_id"] = m["id"]
+			}
+		}
+	}
+	result["needs_followup"] = !inT.IsZero() && (outT.IsZero() || inT.After(outT))
+	return result
+}
+func idOfAny(v any) int64 { n, _ := strconv.ParseInt(fmt.Sprint(v), 10, 64); return n }
+
 func addTickets(r *cobra.Command) {
 	r.AddCommand(&cobra.Command{Use: "status", Short: "Check authentication and show current profile", Args: cobra.NoArgs, RunE: func(c *cobra.Command, a []string) error {
 		v, e := request(c.Context(), "GET", "/api/v1/profile", nil, nil, "")
@@ -154,8 +204,58 @@ func addTickets(r *cobra.Command) {
 		if e != nil {
 			return e
 		}
-		return emit(map[string]any{"conversation": v, "messages": m})
+		summary := followupSummary(m)
+		return emit(map[string]any{"conversation": v, "messages": m, "followup": summary})
 	}})
+	var followLimit int
+	var followIDs []string
+	follow := &cobra.Command{Use: "followup", Short: "Determine follow-up from last incoming/outgoing messages", Args: cobra.NoArgs, RunE: func(c *cobra.Command, a []string) error {
+		convos := []any{}
+		if len(followIDs) > 0 {
+			for _, id := range followIDs {
+				if e := validateConversationID(id); e != nil {
+					return e
+				}
+				v, e := callAccount(c.Context(), "GET", "/conversations/"+id, nil, nil)
+				if e != nil {
+					return e
+				}
+				convos = append(convos, v)
+			}
+		} else {
+			v, e := callAccount(c.Context(), "GET", "/conversations", url.Values{"status": {"open"}, "page": {"1"}}, nil)
+			if e != nil {
+				return e
+			}
+			convos = payload(v)
+			if convos == nil {
+				return errors.New("unrecognized conversation payload")
+			}
+			if followLimit > 0 && len(convos) > followLimit {
+				convos = convos[:followLimit]
+			}
+		}
+		rows := []any{}
+		for _, x := range convos {
+			cm, ok := x.(map[string]any)
+			if !ok {
+				continue
+			}
+			id := fmt.Sprint(cm["id"])
+			hist, e := messageHistory(c.Context(), id, "", true)
+			if e != nil {
+				return e
+			}
+			row := followupSummary(hist)
+			row["conversation_id"] = id
+			row["customer"] = conversationSender(cm)
+			rows = append(rows, row)
+		}
+		return emit(rows)
+	}}
+	follow.Flags().IntVar(&followLimit, "limit", 50, "Maximum open conversations to inspect (default 50)")
+	follow.Flags().StringSliceVar(&followIDs, "ids", nil, "Inspect specified conversation IDs")
+	r.AddCommand(follow)
 	var before string
 	var allMessages bool
 	messages := &cobra.Command{Use: "messages CONVERSATION_ID", Short: "Read conversation messages", Args: conversationArgs(1), RunE: func(c *cobra.Command, a []string) error {

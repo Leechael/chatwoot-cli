@@ -60,6 +60,23 @@ func TestCatalogCoverage(t *testing.T) {
 		}
 	}
 }
+func TestFollowupSummaryFiltersPrivateAndActivity(t *testing.T) {
+	msgs := []any{
+		map[string]any{"id": 1, "message_type": 0, "created_at": "2025-01-01T10:00:00Z"},
+		map[string]any{"id": 2, "message_type": 1, "private": true, "created_at": "2025-01-01T12:00:00Z"},
+		map[string]any{"id": 3, "message_type": 2, "created_at": "2025-01-01T13:00:00Z"},
+	}
+	got := followupSummary(msgs)
+	if got["needs_followup"] != true || got["last_incoming_id"] != 1 || got["last_outgoing_id"] != nil {
+		t.Fatalf("unexpected summary: %#v", got)
+	}
+	msgs = append(msgs, map[string]any{"id": 4, "message_type": 1, "private": false, "created_at": "2025-01-01T11:00:00Z"})
+	got = followupSummary(msgs)
+	if got["needs_followup"] != false || got["last_outgoing_id"] != 4 {
+		t.Fatalf("unexpected summary: %#v", got)
+	}
+}
+
 func TestMessagesPagination(t *testing.T) {
 	n := 0
 	setup(t, func(w http.ResponseWriter, r *http.Request) {
